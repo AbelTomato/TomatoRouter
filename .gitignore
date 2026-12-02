@@ -4,3 +4,4 @@
 /config/.*.tomato-tmp-*
 *.log
 .env
+.workbuddy-ai/

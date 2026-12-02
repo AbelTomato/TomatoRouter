@@ -1,10 +1,12 @@
-# Tomato Router
+# TomatoRouter
 
 面向 Codex 的本地 OpenAI Responses API 网关。用 Rust 编写，运行在 Windows 上，把 Windows 原生和 WSL 里的 Codex 流量统一收敛到一个入口，并按**严格优先级**在多个 OpenAI 兼容中转站之间故障转移。
 
 ## 特性
 
-- 对外只暴露 Responses API（`POST /v1/responses`），满足 Codex 0.167+ 的 `wire_api = "responses"` 要求。
+- 对外暴露两个入口，共用同一套 provider 链、严格优先级、队列、熔断与故障转移：
+  - `POST /v1/responses`：Responses API，满足 Codex 0.167+ 的 `wire_api = "responses"` 要求。
+  - `POST /v1/chat/completions`：Chat Completions，供 OpenCode 等 harness 使用；支持流式与非流式（非流式由网关内部聚合成单个 `chat.completion`）。
 - 上游支持三种模式：
   - `wire_api = "responses"`：原生 Responses 透传，保留 reasoning、原生工具和完整流式事件。
   - `wire_api = "chat"`：把 Responses 请求翻译成 Chat Completions，再把 Chat SSE 翻译回 Responses SSE。
@@ -14,6 +16,7 @@
 - 每 provider 独立并发上限、等待队列、队列超时和熔断器。
 - `max_queue = 0` 表示不等待：并发槽位满时立即降级到下一个 provider。
 - 在向客户端提交第一个事件之前，所有失败都可自动降级；一旦开始输出，失败会以 `response.failed` / `error` 事件结束。
+- 可作为常驻服务被外部管理：`/healthz` 返回 `pid`/`instance_id`/`features`，重复实例以退出码 `3` 退出，`POST /admin/shutdown` 优雅关停，`POST /admin/reload` 热重载配置，`--parent-pid` 绑定父进程生命周期。
 - 本地 Bearer token 鉴权、请求体大小限制、健康检查和运行状态接口。
 - 内置 TUI 控制台，可在同一进程内编辑配置、查看 provider 状态和日志，并启动/停止/重启网关。
 
@@ -45,13 +48,13 @@ Copy-Item config\tomato.example.toml config\tomato.toml
 $env:PRIMARY_API_KEY = "sk-primary-..."
 $env:BACKUP_API_KEY  = "sk-backup-..."
 
-.\target\release\tomato-router.exe --config config\tomato.toml --check
+.\target\release\tomato_router.exe --config config\tomato.toml --check
 ```
 
 ### 3. 启动
 
 ```powershell
-.\target\release\tomato-router.exe --config config\tomato.toml
+.\target\release\tomato_router.exe --config config\tomato.toml
 ```
 
 默认监听 `127.0.0.1:8787`。启动日志会打印实际监听地址和 provider 数量。
@@ -72,13 +75,13 @@ curl.exe -H "Authorization: Bearer $env:TOMATO_ROUTER_KEY" http://127.0.0.1:8787
 不想开两个终端时，可以用内置 TUI 同时编辑配置和控制网关：
 
 ```powershell
-.\target\release\tomato-router.exe --config config\tomato.toml tui
+.\target\release\tomato_router.exe --config config\tomato.toml tui
 ```
 
 打开后立即启动网关：
 
 ```powershell
-.\target\release\tomato-router.exe --config config\tomato.toml tui --autostart
+.\target\release\tomato_router.exe --config config\tomato.toml tui --autostart
 ```
 
 TUI 要求交互式终端，建议使用 Windows Terminal，窗口至少 60x18。按键、保存语义和日志行为见 [docs/tui.md](docs/tui.md)。
@@ -92,7 +95,7 @@ model = "gpt-5.5"
 model_provider = "tomato"
 
 [model_providers.tomato]
-name = "Tomato Router"
+name = "TomatoRouter"
 base_url = "http://127.0.0.1:8787/v1"
 env_key = "TOMATO_ROUTER_KEY"
 wire_api = "responses"
@@ -110,7 +113,7 @@ codex
 自动更新 Codex 配置：
 
 ```powershell
-.\target\release\tomato-router.exe --config config\tomato.toml codex sync
+.\target\release\tomato_router.exe --config config\tomato.toml codex sync
 ```
 
 命令支持 `--dry-run`、显式 `--codex-config` / `--codex-home` 和 WSL UNC 路径，细节见 [docs/codex-setup.md](docs/codex-setup.md)。
@@ -124,15 +127,20 @@ WSL 访问 Windows 上的网关有镜像网络和 NAT 两种方式，见 [docs/c
 | 方法 | 路径 | 说明 |
 | --- | --- | --- |
 | `POST` | `/v1/responses` | Responses API，支持流式和非流式（非流式需要原生 Responses 上游） |
+| `POST` | `/v1/chat/completions` | Chat Completions API，流式与非流式都支持 |
 | `GET` | `/v1/models` | 已配置的模型列表 |
 | `GET` | `/v1/models/{model}` | 单个模型 |
 | `GET` | `/v1/responses/{id}` | 固定返回 404：网关无状态，不存储 response |
-| `GET` | `/healthz` | 存活检查 |
+| `GET` | `/healthz` | 存活检查，返回 `version`/`features`/`pid`/`instance_id` |
 | `GET` | `/readyz` | 至少一个 provider 的熔断器可用时返回 200 |
 | `GET` | `/admin/status` | provider 队列、并发、熔断器和鉴权状态 |
+| `POST` | `/admin/reload` | 重新读取配置文件并原子替换运行时快照 |
+| `POST` | `/admin/shutdown` | 优雅关停：先返回 `202 {"status":"draining"}`，再等待在途流结束 |
 | `GET` | `/` | 服务信息 |
 
 所有 `/v1/*` 和 `/admin/*` 接口在 `require_auth = true` 时都需要 `Authorization: Bearer <key>`，也接受 `x-api-key: <key>`。
+
+`/admin/reload` 与 `/admin/shutdown` 额外要求连接来源是 loopback——默认配置里 `require_auth` 是关闭的，只靠 token 不足以保护这两个动词。
 
 ## 路由与故障转移
 
@@ -174,12 +182,47 @@ failure_threshold = 3
 
 鉴权方式、Chat 兼容选项、Messages/Claude 参数和高级字段见 [docs/configuration.md](docs/configuration.md)。
 
+## 配置校验与进程生命周期
+
+`--check` 有两个开关，供外部工具（如 Desk 的配置表单保存闸）调用：
+
+```powershell
+# 只校验结构，不读环境变量。配置将由另一个进程注入密钥时使用。
+.\target\release\tomato_router.exe --config config\tomato.toml --check --structure-only
+
+# 机器可读输出：{"ok":bool,"stage":"structure|runtime","errors":[{"code","message","provider"?}]}
+.\target\release\tomato_router.exe --config config\tomato.toml --check --check-json
+```
+
+默认 `--check`（不带开关）仍是「结构 + 运行时」完整校验，行为与旧版本一致。
+
+退出码：`0` 通过；`1` 配置非法；`2` 用法错误（由 clap 产生）；`3` 端口上已有 Router 实例。错误码表见 [docs/configuration.md](docs/configuration.md#退出码与错误码)。
+
+进程生命周期：
+
+```powershell
+# 重复启动会打印「already running on :8787 (pid N, instance ...)」并以退出码 3 退出
+.\target\release\tomato_router.exe --config config\tomato.toml
+
+# 热重载：provider/路由立即生效，进行中的流不中断
+curl.exe -X POST http://127.0.0.1:8787/admin/reload
+
+# 优雅关停：等在途流结束或到 server.shutdown_grace_ms 超时
+curl.exe -X POST http://127.0.0.1:8787/admin/shutdown
+
+# 托管模式：父进程消失后自动优雅退出。附着模式不要传这个参数。
+.\target\release\tomato_router.exe --config config\tomato.toml --parent-pid 1234
+```
+
 ## 已知限制
 
-- **Chat 和 Messages 适配器只支持流式请求。** 非流式请求需要原生 Responses 上游；Codex 始终发送 `stream: true`，正常使用不受影响。
+- **`/v1/responses` 的非流式请求需要原生 Responses 上游。** Chat 和 Messages 适配器只产出流式 Responses 事件；Codex 始终发送 `stream: true`，正常使用不受影响。`/v1/chat/completions` 不受此限制——它在内部流式执行，再聚合成单个 JSON。
+- **Chat 入口不接受白名单外参数。** `n > 1`、`logprobs`、`seed`、`presence_penalty`、`frequency_penalty`、`user` 会返回 `400 unsupported_parameter` 并给出 `param`，而不是静默丢弃。图片与音频输入返回 `400 unsupported_content`。
 - **Chat 和 Messages 适配器会丢弃原生工具。** `web_search`、`tool_search` 等没有等价物；函数工具和自定义工具会翻译。
 - **Messages 的 thinking 通过 reasoning summary 暴露。** thinking 文本和 signature 保存在 `encrypted_content` 中，隐藏推理不保证完整可见；MVP 不实现 `cache_control`。
 - **网关完全无状态。** `previous_response_id` 会被拒绝；Codex 使用 `store: false` 并每次发送完整历史。
+- **`/admin/reload` 会重置熔断计数。** 重建 provider 注册表时，熔断计数和信号量状态从零开始；进行中的请求持有旧 `Arc<Provider>`，会正常跑完。
+- **`/admin/reload` 不能改变监听地址。** 端口已绑定，响应里的 `listen_changed: true` 提示需要重启。
 - **不保证 prompt cache 命中。** 不同 provider 的缓存策略不同。
 - **`apply_patch` 是尽力而为的转换。** 模型不遵守格式时可能生成无效 patch。
 

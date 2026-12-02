@@ -1,4 +1,4 @@
-# Tomato Router example configuration.
+# TomatoRouter example configuration.
 #
 # Copy this file to config/tomato.toml and replace the placeholder URLs and
 # environment variable names. The real config file is gitignored.
@@ -18,6 +18,10 @@ max_body_bytes = 33554432
 connect_timeout_ms = 10000
 first_byte_timeout_ms = 120000
 stream_idle_timeout_ms = 300000
+# How long `POST /admin/shutdown` (and Ctrl+C) waits for in-flight streams to
+# finish. `0` means "do not wait". 10s covers a normal answer wrapping up; 5s is
+# too tight for long replies.
+shutdown_grace_ms = 10000
 # Logs full request bodies at info level. Keep this off unless debugging:
 # request bodies contain prompts, source code and tool output.
 log_request_bodies = false

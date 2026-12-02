@@ -832,7 +832,7 @@ impl App {
         ) && !self.service.quit_requested
         {
             self.open_confirm(
-                "Quit Tomato Router?",
+                "Quit TomatoRouter?",
                 "The gateway runs inside this TUI. Quitting will stop the gateway.",
                 ConfirmAction::Quit,
             );
@@ -1208,6 +1208,7 @@ impl App {
             .as_ref()
             .map(|state| {
                 state
+                    .runtime()
                     .providers
                     .all()
                     .iter()
@@ -1217,26 +1218,32 @@ impl App {
             .unwrap_or(0)
     }
 
-    pub fn active_config(&self) -> Option<&Config> {
-        self.draft.as_ref().map(|draft| &draft.config).or_else(|| {
-            self.service
-                .state
-                .as_ref()
-                .map(|state| state.config.as_ref())
-        })
+    /// The configuration the TUI should display: the unsaved draft when one is
+    /// open, otherwise the snapshot the running gateway loaded.
+    pub fn active_config(&self) -> Option<Config> {
+        self.draft
+            .as_ref()
+            .map(|draft| draft.config.clone())
+            .or_else(|| {
+                self.service
+                    .state
+                    .as_ref()
+                    .map(|state| state.runtime().config.as_ref().clone())
+            })
     }
 
     pub fn pending_restart(&self) -> bool {
         match (&self.draft, &self.service.state) {
             (Some(draft), Some(state)) => {
+                let running = state.runtime();
                 if self.listen_override.is_some() {
                     let mut expected = draft.config.clone();
                     if let Some(listen) = &self.listen_override {
                         expected.server.listen = listen.clone();
                     }
-                    expected != *state.config
+                    expected != *running.config
                 } else {
-                    draft.config != *state.config
+                    draft.config != *running.config
                 }
             }
             _ => false,
@@ -1257,6 +1264,7 @@ impl App {
             .as_ref()
             .map(|state| {
                 state
+                    .runtime()
                     .providers
                     .all()
                     .iter()

@@ -9,7 +9,7 @@ model = "gpt-5.5"
 model_provider = "tomato"
 
 [model_providers.tomato]
-name = "Tomato Router"
+name = "TomatoRouter"
 base_url = "http://127.0.0.1:8787/v1"
 env_key = "TOMATO_ROUTER_KEY"
 wire_api = "responses"
@@ -26,22 +26,22 @@ codex
 
 ## 自动同步 Codex 配置
 
-网关配置完成后，可以让 Tomato Router 自动更新 Codex 的用户级 `config.toml`。命令只维护 `model`、`model_provider` 以及目标 provider 下的 `name`、`base_url`、`env_key` 和 `wire_api`，会保留 Codex 的其他设置、注释和已有 provider 字段；不会把真实 API key 写入文件或输出到日志。
+网关配置完成后，可以让 TomatoRouter 自动更新 Codex 的用户级 `config.toml`。命令只维护 `model`、`model_provider` 以及目标 provider 下的 `name`、`base_url`、`env_key` 和 `wire_api`，会保留 Codex 的其他设置、注释和已有 provider 字段；不会把真实 API key 写入文件或输出到日志。
 
 ```powershell
-.\target\release\tomato-router.exe --config config\tomato.toml codex sync
+.\target\release\tomato_router.exe --config config\tomato.toml codex sync
 ```
 
 默认目标是 Windows 的 `%USERPROFILE%\.codex\config.toml`，Linux/WSL 中则使用 `$CODEX_HOME/config.toml`，没有 `CODEX_HOME` 时使用 `~/.codex/config.toml`。可以显式指定目标：
 
 ```powershell
 # Windows 原生 Codex
-.\target\release\tomato-router.exe --config config\tomato.toml codex sync `
+.\target\release\tomato_router.exe --config config\tomato.toml codex sync `
   --codex-config "$env:USERPROFILE\.codex\config.toml" `
   --model gpt-5.5
 
 # 从 Windows 访问 WSL 中的 Codex 配置
-.\target\release\tomato-router.exe --config config\tomato.toml codex sync `
+.\target\release\tomato_router.exe --config config\tomato.toml codex sync `
   --codex-config "\\wsl.localhost\Ubuntu\home\user\.codex\config.toml"
 ```
 

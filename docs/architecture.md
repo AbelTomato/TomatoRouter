@@ -2,11 +2,11 @@
 
 ## 目标
 
-Tomato Router 是运行在 Windows 本机的单进程 HTTP 网关。它接受 Codex 的 Responses API 请求，按配置的严格优先级选择上游 provider，并在不破坏流式语义的前提下完成故障转移。
+TomatoRouter 是运行在 Windows 本机的单进程 HTTP 网关。它接受 Codex 的 Responses API 请求，按配置的严格优先级选择上游 provider，并在不破坏流式语义的前提下完成故障转移。
 
 设计约束：
 
-- 对外协议固定为 Responses API。
+- 对外提供两个入口：`POST /v1/responses`（主协议）与 `POST /v1/chat/completions`（harness 兼容入口）。两者共用同一套路由与故障转移状态机。
 - 上游可以是原生 Responses、Chat Completions 或 Anthropic Messages。
 - 路由是严格单调的：只允许从高优先级向低优先级走。
 - 网关无状态：不存储 response，不依赖 `previous_response_id`。
@@ -45,13 +45,16 @@ Codex (Windows/WSL)
 
 | 模块 | 职责 |
 | --- | --- |
-| `config` | TOML 解析、默认值、环境变量展开、启动期校验 |
+| `config` | TOML 解析、默认值、环境变量展开、启动期校验（结构/运行时分离，输出稳定错误码） |
+| `state` | `Runtime` 不可变快照（config/providers/router/api_keys）、单 `ArcSwap`、`instance_id`、关停信号 |
 | `provider` | HTTP client、鉴权、并发信号量、等待队列、熔断器、状态快照 |
 | `router` | 模型到 provider 链的解析、模型列表 |
-| `gateway` | 严格优先级循环、错误分类、提交点控制 |
-| `server` | Axum 路由、本地鉴权、请求体限制、健康/状态接口 |
+| `gateway` | 严格优先级循环、错误分类、提交点控制；`execute_chat_ingress` 为 chat 入口薄封装 |
+| `server` | Axum 路由（v1/admin/lifecycle 三组）、本地鉴权、请求体限制、健康/状态/生命周期接口 |
 | `protocol::sse` | 增量 SSE 解析，支持跨 chunk、CRLF、注释和多行 data |
 | `protocol::chat` | Responses 请求 -> Chat 请求、历史消息、工具和工具调用翻译 |
+| `protocol::chat_ingress` | Chat 请求 -> Responses 请求（参数白名单、内容拒绝） |
+| `protocol::chat_egress` | Responses SSE -> `chat.completion.chunk`，以及非流式聚合 |
 | `upstream::responses` | 原生 Responses 透传、首事件探测、JSON/SSE 适配 |
 | `upstream::chat` | Chat 上游调用、首事件探测、Chat SSE -> Responses SSE 翻译 |
 | `codex` | Codex `config.toml` 路径解析、provider 字段局部更新、备份和原子替换 |
@@ -63,13 +66,16 @@ Codex (Windows/WSL)
 
 ```text
 src/
-  config.rs          TOML 配置、校验、环境变量展开
+  config.rs          TOML 配置、校验、环境变量展开、机器可读校验问题
+  state.rs           Runtime 快照、ArcSwap、instance_id、关停信号
   provider.rs        并发槽位、等待队列、熔断器、鉴权、HTTP client
   router.rs          严格优先级链解析和模型列表
   gateway.rs         失败转移主循环
-  server.rs          Axum 路由、本地鉴权、状态接口
+  server.rs          Axum 路由、本地鉴权、状态与生命周期接口
   protocol/
     chat.rs          Responses -> Chat 请求/历史/工具翻译
+    chat_ingress.rs  Chat -> Responses 请求翻译
+    chat_egress.rs   Responses SSE -> Chat SSE 翻译与聚合
     messages.rs      Responses -> Anthropic Messages 请求/thinking 编解码
     tools.rs         共享工具路由、namespace 展开和 custom tool 包装
     sse.rs           SSE 解析器
@@ -84,11 +90,12 @@ docs/
   codex-desktop-custom-models.md
                      桌面端自定义模型目录
   tui.md             TUI 按键和保存语义
+  plans/             阶段性实施计划
 ```
 
 ## Codex 配置同步
 
-`tomato-router codex sync` 在读取并校验网关配置后生成 Codex 配置更新。默认模型取第一个非 `*` 路由模型，其次取第一个 provider 模型映射，仍没有时使用 `gpt-5.5`；endpoint 默认由 `server.listen` 生成，绑定 `0.0.0.0` 或 `::` 时写入客户端可访问的 `127.0.0.1`。
+`tomato_router codex sync` 在读取并校验网关配置后生成 Codex 配置更新。默认模型取第一个非 `*` 路由模型，其次取第一个 provider 模型映射，仍没有时使用 `gpt-5.5`；endpoint 默认由 `server.listen` 生成，绑定 `0.0.0.0` 或 `::` 时写入客户端可访问的 `127.0.0.1`。
 
 同步使用 `toml_edit` 修改顶层 `model`、`model_provider` 和 `[model_providers.<id>]` 下的 `name`、`base_url`、`env_key`、`wire_api`，因此无关字段、注释和其他 provider 会保留。已有文件先备份，再把内容写入同目录临时文件并替换目标；空文件或不存在的文件直接创建。`--dry-run` 只生成计划，不创建目录、备份或写入文件。
 
@@ -96,7 +103,7 @@ docs/
 
 ## TUI 控制台
 
-`tomato-router tui` 在同一个进程内提供配置编辑和网关控制，入口在 `src/tui/mod.rs`。CLI 识别 `tui` 子命令后不会初始化 headless 日志，也不会预先执行 `Config::load` 的运行时校验；因此缺少环境变量的配置仍能打开并修复。
+`tomato_router tui` 在同一个进程内提供配置编辑和网关控制，入口在 `src/tui/mod.rs`。CLI 识别 `tui` 子命令后不会初始化 headless 日志，也不会预先执行 `Config::load` 的运行时校验；因此缺少环境变量的配置仍能打开并修复。
 
 ### 进程模型
 
@@ -466,6 +473,112 @@ message_stop
 
 分类后的降级和熔断规则与原生 Responses / Chat 完全一致。
 
+## Chat Completions 入口
+
+`POST /v1/chat/completions` 不复制网关状态机。它把 chat 请求翻译成 Responses 请求，交给 `gateway::execute`，再把 Responses 事件流翻译回 chat 帧（决策 D1）：
+
+```text
+POST /v1/chat/completions
+  -> protocol::chat_ingress::to_responses_request()   chat 请求 -> Responses 请求
+  -> gateway::execute(..., client_wants_stream = true) 现有链路，零改动
+  -> protocol::chat_egress::convert()                  Responses SSE -> chat.completion.chunk
+```
+
+选这条路而不是「按上游 wire_api 分三路」，是因为 `gateway::execute` 里的严格优先级、`begin_attempt`、信号量准入、`QueueError` 分类、`should_failover` 判定全部围绕「一个 Responses 形状的请求 + 一个 Responses 形状的响应」写成；分三路等于把同一套降级逻辑写三遍，且必然漂移。
+
+### 两条必须遵守的约束
+
+1. **翻译层不得提前发字节。** 内部永远是 Responses 事件流，`response.created` 仍是提交点；chat 的首帧 `role` delta 是翻译层产物，必须发生在上游已提交之后。否则「还没开始（可重试）」与「中途断了（不可重试）」无法区分。
+2. **chat 入口不得引入新的状态机分支。** `gateway.rs` 只新增 `execute_chat_ingress()` 薄封装，`execute()` 内部结构保持不变——它是 Codex Desktop 正在走的生产路径。
+
+### 请求侧规则
+
+| chat 输入 | Responses 输出 |
+| --- | --- |
+| `messages[role=system\|developer].content` | 依序拼进 `instructions`（空行分隔） |
+| `messages[role=user]` | `input[] = {type:"message", role:"user", content:[{type:"input_text",text}]}` |
+| `messages[role=assistant].content` | `input[] = {type:"message", role:"assistant", content:[{type:"output_text",text}]}` |
+| `messages[role=assistant].tool_calls[]` | `input[] = {type:"function_call", call_id, name, arguments}` |
+| `messages[role=tool].content` | `input[] = {type:"function_call_output", call_id, output}` |
+| `tools[type=function]` | 扁平化为 Responses function tool |
+| `tool_choice` | `auto`/`none`/`required`/`{type:function,name}` 平移 |
+| `max_tokens` / `max_completion_tokens` | `max_output_tokens`（后者优先） |
+| `temperature` / `top_p` / `stop` / `parallel_tool_calls` | 同名平移 |
+| `response_format.type=json_schema` | `text.format` |
+| `stream` | 内部恒置 `true`；原值另存，决定出站编码 |
+| 缺失项 | 恒补 `store:false`；`previous_response_id` 一律拒绝 |
+
+显式拒绝而不是静默丢弃：
+
+| 情况 | 响应 |
+| --- | --- |
+| `n > 1`、`logprobs`、`top_logprobs`、`seed`、`presence_penalty`、`frequency_penalty`、`user` | `400 unsupported_parameter`，`param` 给出字段名 |
+| `content` 中的 `image_url` / `input_audio` | `400 unsupported_content`，`param` 给出 `messages[i].content[j]` |
+| 非 `function` 类型的 tool | `400 unsupported_parameter` |
+
+静默丢弃会让 OpenCode 这类客户端以为参数生效，排查成本远高于一次明确报错。
+
+### 响应侧事件映射
+
+| Responses 事件 | chat 输出 |
+| --- | --- |
+| `response.created` | 首帧 `{delta:{role:"assistant",content:""}}`，记录 `id` / `created_at` |
+| `response.output_text.delta` | `{delta:{content:<delta>}}` |
+| `response.reasoning_summary_text.delta` / `response.reasoning_text.delta` | `{delta:{<reasoning_field>:<delta>}}`，默认 `reasoning_content` |
+| `response.output_item.added`（`function_call` / `custom_tool_call`） | `{delta:{tool_calls:[{index,id,type:"function",function:{name,arguments:""}}]}}` |
+| `response.function_call_arguments.delta` / `response.custom_tool_call_input.delta` | `{delta:{tool_calls:[{index,function:{arguments:<delta>}}]}}` |
+| `response.completed` / `response.incomplete` | `finish_reason` 帧 + 可选 `usage` 帧 + `data: [DONE]` |
+| `response.failed` / `error` | `{error:{...}}` 帧 + `data: [DONE]` |
+| 上游只给终态（原生 Responses 返回 JSON 时被合成为 `created`+`completed`） | 回放 `response.output` 为等价 delta 帧 |
+
+`finish_reason` 判定顺序：出现过 tool_call → `tool_calls`；`incomplete` 且原因为 `max_output_tokens` → `length`；`content_filter` → `content_filter`；其余 → `stop`。
+
+**`tool_calls[].index` 用稠密映射，而不是直接取 `output_index`。** OpenAI 客户端把 `index` 当数组下标用；`output_index` 同时统计文本 item，回复以正文开头时第一个工具会拿到 `index=1`，产生空洞。网关按 `output_index` 首次出现顺序分配 0,1,2…，既稳定又稠密。这是对计划 §R1.2 的实现细化，已同步到计划文档。
+
+### 非流式
+
+`stream:false` 的 chat 请求在内部仍以流式执行（Chat / Messages 适配器只产出流式 Responses 事件），由 `chat_egress` 把帧折叠成单个 `chat.completion`。聚合缓冲上限 8MB，超限返回 `400 payload_too_large`。因为聚合期间客户端还没有收到任何字节，失败仍可返回真实的 HTTP 错误码。
+
+## 生命周期与配置重载
+
+### 运行时快照
+
+`config`、`providers`、`router`、`api_keys` 打成一个不可变 `Runtime`，由单个 `ArcSwap<Runtime>` 持有：
+
+```rust
+pub struct Runtime {
+    pub config: Arc<Config>,
+    pub providers: Arc<ProviderRegistry>,
+    pub router: Arc<ModelRouter>,
+    pub api_keys: Arc<Vec<String>>,
+}
+```
+
+每个请求入口只调用一次 `state.runtime()`（即 `load_full()`），全程只用这一份快照。若四者各持一个 `ArcSwap`，一次 reload 会产生撕裂读：请求拿到新 `router`、旧 `providers`，`chain_for` 返回的 provider id 在旧注册表里查不到，直接 500。
+
+`metrics`、`started_at`、`instance_id` 不随 reload 变化，因此留在 `AppState` 上而不是 `Runtime` 里。
+
+### 五件套
+
+| 能力 | 实现 |
+| --- | --- |
+| 单实例标识 | 端口绑定即锁；`/healthz` 返回 `pid` + `instance_id`（启动时生成的 UUIDv4） |
+| 友好退出 | `bind()` 返回 `AddrInUse` 时以 500ms 超时探测 `/healthz`：`service` 为 `tomato_router`（或旧版 `tomato-router`）则 stderr 打印 `already running on :PORT (pid N, instance X)` 并 `exit(3)`；否则按原错误 `exit(1)` |
+| 优雅关停 | `POST /admin/shutdown` 先回 `202 {"status":"draining"}` 再触发 `watch` 信号；`axum::serve` 的 `with_graceful_shutdown` 等待在途连接，主循环另有 `server.shutdown_grace_ms` 兜底超时 |
+| 父进程绑定 | `--parent-pid`，2s 轮询。Windows 用 `OpenProcess(PROCESS_SYNCHRONIZE)` + `WaitForSingleObject(2000)`；Unix 用 `kill(pid, 0)`，`EPERM` 视为存活 |
+| 配置重载 | `POST /admin/reload`：重读文件 → `Config::load` → `Runtime::build` → `runtime.store` |
+
+### 两个生命周期的边界条件
+
+- **`/admin/shutdown` 与 `/admin/reload` 要求 loopback 连接。** 默认配置 `require_auth = false`，只靠 token 挡不住本机任意进程；因此 `axum::serve` 使用 `into_make_service_with_connect_info::<SocketAddr>()`，处理器里校验 peer 地址。`require_auth = true` 时再叠加 token 校验。
+- **`--parent-pid` 探测失败时停用功能而不是退出。** `OpenProcess` 权限不足或进程已消失时打 `warn` 并放弃监听。误杀用户手动启动的实例，代价远高于留一个孤儿进程。
+
+### reload 的已知副作用
+
+- **熔断计数与信号量状态重置。** 重建 `ProviderRegistry` 会得到全新的 `Provider`，计数从 0 开始；进行中的请求持有旧 `Arc<Provider>`，会正常跑完。`/admin/reload` 的响应里 `breakers_reset: true` 显式标注这一点。
+- **监听地址不生效。** 端口已绑定，快照保留实际生效的 `listen`，响应里用 `listen_changed: true` 提示需要重启。这样 `/admin/status` 报告的一直是真实绑定地址。
+- **失败保留旧快照。** 解析或构建失败时返回 `400` 和原始报错文本，不替换 `Runtime`；Desk 直接把这段原文展示给用户。
+
 ## 原生 Responses 透传
 
 - 复制客户端 JSON，只改 `model` 和 `stream`。
@@ -483,10 +596,12 @@ message_stop
 - API key 只从配置或环境变量读取，不写入日志。
 - `log_request_bodies` 默认关闭；开启后请求体（可能包含源码和 prompt）会进入日志。
 - `/healthz` 和 `/readyz` 不需要鉴权，便于 Windows 服务/探针使用；它们不返回 provider key。
+- `/admin/shutdown` 和 `/admin/reload` 只接受 loopback 连接，`require_auth = true` 时再叠加 token 校验。
+- `/admin/status` 的 `auth` 字段只给出 `ok` 与 `detail` 文本，不返回密钥值。
 
 ## 后续可扩展点
 
-- Chat / Messages 适配器的非流式聚合。
+- `/v1/responses` 的非流式请求对 Chat / Messages 上游的支持（chat 入口已通过内部聚合绕开该限制）。
 - Chat reasoning 字段（如 `reasoning_content`）到 Responses reasoning 事件的映射。
 - Messages 的 `cache_control` 断点写入和更精细的 cache 策略。
 - 更精细的 `Retry-After` 处理（当前读取但未用于等待）。

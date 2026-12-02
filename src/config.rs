@@ -32,6 +32,10 @@ pub struct ServerConfig {
     pub first_byte_timeout_ms: u64,
     #[serde(default = "default_stream_idle_timeout_ms")]
     pub stream_idle_timeout_ms: u64,
+    /// How long `POST /admin/shutdown` and Ctrl+C wait for in-flight streams.
+    /// `0` means "do not wait at all".
+    #[serde(default = "default_shutdown_grace_ms")]
+    pub shutdown_grace_ms: u64,
     #[serde(default)]
     pub log_request_bodies: bool,
 }
@@ -46,6 +50,7 @@ impl Default for ServerConfig {
             connect_timeout_ms: default_connect_timeout_ms(),
             first_byte_timeout_ms: default_first_byte_timeout_ms(),
             stream_idle_timeout_ms: default_stream_idle_timeout_ms(),
+            shutdown_grace_ms: default_shutdown_grace_ms(),
             log_request_bodies: false,
         }
     }
@@ -231,6 +236,37 @@ pub struct RouteConfig {
     pub chain: Vec<String>,
 }
 
+/// One machine-readable validation problem.
+///
+/// `code` is the frozen contract (`docs/plans/2026-12-01-m0-agent-integration.md`
+/// §6.2). `message` is the raw English detail and is safe to show as-is.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ValidationIssue {
+    pub code: &'static str,
+    pub provider: Option<String>,
+    pub message: String,
+}
+
+impl ValidationIssue {
+    pub fn new(code: &'static str, provider: Option<&str>, message: impl Into<String>) -> Self {
+        Self {
+            code,
+            provider: provider.map(str::to_string),
+            message: message.into(),
+        }
+    }
+
+    pub fn to_json(&self) -> serde_json::Value {
+        let mut object = serde_json::Map::new();
+        object.insert("code".to_string(), serde_json::json!(self.code));
+        if let Some(provider) = &self.provider {
+            object.insert("provider".to_string(), serde_json::json!(provider));
+        }
+        object.insert("message".to_string(), serde_json::json!(self.message));
+        serde_json::Value::Object(object)
+    }
+}
+
 impl Config {
     /// Read and parse a configuration file without running semantic validation.
     ///
@@ -258,116 +294,241 @@ impl Config {
     /// Validate shape, references and numeric limits without touching the
     /// process environment.
     pub fn validate_structure(&self) -> Result<()> {
-        if self.providers.is_empty() {
-            bail!("config must define at least one provider");
+        match self.structure_issues().into_iter().next() {
+            Some(issue) => bail!("{}", issue.message),
+            None => Ok(()),
         }
-        if self.providers.len() > 1 {
-            let mut ids = std::collections::HashSet::new();
-            for provider in &self.providers {
-                if !ids.insert(provider.id.as_str()) {
-                    bail!("duplicate provider id `{}`", provider.id);
-                }
-            }
-        }
-
-        for provider in &self.providers {
-            if provider.id.trim().is_empty() {
-                bail!("provider id must not be empty");
-            }
-            if provider.max_concurrency == 0 {
-                bail!("provider `{}`: max_concurrency must be > 0", provider.id);
-            }
-            if provider.failure_threshold == 0 {
-                bail!("provider `{}`: failure_threshold must be > 0", provider.id);
-            }
-            let url = Url::parse(&provider.base_url)
-                .with_context(|| format!("provider `{}`: invalid base_url", provider.id))?;
-            if !matches!(url.scheme(), "http" | "https") {
-                bail!(
-                    "provider `{}`: base_url must use http or https, got `{}`",
-                    provider.id,
-                    url.scheme()
-                );
-            }
-            if url.query().is_some() || url.fragment().is_some() {
-                bail!(
-                    "provider `{}`: put query params in `query`, not in base_url",
-                    provider.id
-                );
-            }
-            if let Some(extra) = &provider.compat.extra_body
-                && !extra.is_object()
-            {
-                bail!(
-                    "provider `{}`: compat.extra_body must be a JSON object",
-                    provider.id
-                );
-            }
-            if provider.compat.default_max_tokens == 0 {
-                bail!(
-                    "provider `{}`: compat.default_max_tokens must be > 0",
-                    provider.id
-                );
-            }
-        }
-
-        if self.server.listen.trim().is_empty() {
-            bail!("server.listen must not be empty");
-        }
-        if self.server.max_body_bytes == 0 {
-            bail!("server.max_body_bytes must be > 0");
-        }
-        if self.server.first_byte_timeout_ms == 0 {
-            bail!("server.first_byte_timeout_ms must be > 0");
-        }
-        if self.server.stream_idle_timeout_ms == 0 {
-            bail!("server.stream_idle_timeout_ms must be > 0");
-        }
-        if self.server.require_auth && self.server.api_keys.is_empty() {
-            bail!("server.require_auth is true but server.api_keys is empty");
-        }
-        for key in &self.server.api_keys {
-            if key.trim().is_empty() {
-                bail!("server.api_keys must not contain empty keys");
-            }
-        }
-
-        let ids: std::collections::HashSet<&str> =
-            self.providers.iter().map(|p| p.id.as_str()).collect();
-        let mut route_models = std::collections::HashSet::new();
-        for route in &self.routes {
-            if route.model.trim().is_empty() {
-                bail!("route model must not be empty");
-            }
-            if !route_models.insert(route.model.as_str()) {
-                bail!("duplicate route for model `{}`", route.model);
-            }
-            if route.chain.is_empty() {
-                bail!("route `{}`: chain must not be empty", route.model);
-            }
-            for provider_id in &route.chain {
-                if !ids.contains(provider_id.as_str()) {
-                    bail!(
-                        "route `{}` references unknown provider `{provider_id}`",
-                        route.model
-                    );
-                }
-            }
-        }
-
-        Ok(())
     }
 
     /// Validate that configured secrets can be resolved. This reads the process
     /// environment and is therefore separate from structural validation.
     pub fn validate_runtime(&self) -> Result<()> {
-        for (id, ok, detail) in self.provider_env_status() {
-            if !ok {
-                bail!("provider `{id}`: {detail}");
+        match self.runtime_issues().into_iter().next() {
+            Some(issue) => bail!("{}", issue.message),
+            None => Ok(()),
+        }
+    }
+
+    /// Every structural problem, in declaration order.
+    ///
+    /// `--check --check-json` needs stable machine-readable codes, so this
+    /// returns a list instead of failing on the first problem. `Desk` uses the
+    /// codes for localized copy and `message` for the raw detail.
+    pub fn structure_issues(&self) -> Vec<ValidationIssue> {
+        let mut issues = Vec::new();
+
+        if self.providers.is_empty() {
+            issues.push(ValidationIssue::new(
+                "no_providers",
+                None,
+                "config must define at least one provider",
+            ));
+        }
+
+        let mut ids = std::collections::HashSet::new();
+        for provider in &self.providers {
+            let id = provider.id.as_str();
+            if id.trim().is_empty() {
+                issues.push(ValidationIssue::new(
+                    "empty_provider_id",
+                    None,
+                    "provider id must not be empty",
+                ));
+            } else if !ids.insert(id) {
+                issues.push(ValidationIssue::new(
+                    "duplicate_provider_id",
+                    Some(id),
+                    format!("duplicate provider id `{id}`"),
+                ));
+            }
+            if provider.max_concurrency == 0 {
+                issues.push(ValidationIssue::new(
+                    "invalid_max_concurrency",
+                    Some(id),
+                    format!("provider `{id}`: max_concurrency must be > 0"),
+                ));
+            }
+            if provider.failure_threshold == 0 {
+                issues.push(ValidationIssue::new(
+                    "invalid_failure_threshold",
+                    Some(id),
+                    format!("provider `{id}`: failure_threshold must be > 0"),
+                ));
+            }
+            match Url::parse(&provider.base_url) {
+                Ok(url) => {
+                    if !matches!(url.scheme(), "http" | "https") {
+                        issues.push(ValidationIssue::new(
+                            "invalid_base_url_scheme",
+                            Some(id),
+                            format!(
+                                "provider `{id}`: base_url must use http or https, got `{}`",
+                                url.scheme()
+                            ),
+                        ));
+                    }
+                    if url.query().is_some() || url.fragment().is_some() {
+                        issues.push(ValidationIssue::new(
+                            "base_url_has_query",
+                            Some(id),
+                            format!(
+                                "provider `{id}`: put query params in `query`, not in base_url"
+                            ),
+                        ));
+                    }
+                }
+                Err(_) => issues.push(ValidationIssue::new(
+                    "invalid_base_url",
+                    Some(id),
+                    format!("provider `{id}`: invalid base_url"),
+                )),
+            }
+            if let Some(extra) = &provider.compat.extra_body
+                && !extra.is_object()
+            {
+                issues.push(ValidationIssue::new(
+                    "invalid_extra_body",
+                    Some(id),
+                    format!("provider `{id}`: compat.extra_body must be a JSON object"),
+                ));
+            }
+            if provider.compat.default_max_tokens == 0 {
+                issues.push(ValidationIssue::new(
+                    "invalid_default_max_tokens",
+                    Some(id),
+                    format!("provider `{id}`: compat.default_max_tokens must be > 0"),
+                ));
             }
         }
-        self.resolved_server_api_keys()?;
-        Ok(())
+
+        if self.server.listen.trim().is_empty() {
+            issues.push(ValidationIssue::new(
+                "empty_listen",
+                None,
+                "server.listen must not be empty",
+            ));
+        }
+        if self.server.max_body_bytes == 0 {
+            issues.push(ValidationIssue::new(
+                "invalid_max_body_bytes",
+                None,
+                "server.max_body_bytes must be > 0",
+            ));
+        }
+        if self.server.first_byte_timeout_ms == 0 {
+            issues.push(ValidationIssue::new(
+                "invalid_first_byte_timeout",
+                None,
+                "server.first_byte_timeout_ms must be > 0",
+            ));
+        }
+        if self.server.stream_idle_timeout_ms == 0 {
+            issues.push(ValidationIssue::new(
+                "invalid_stream_idle_timeout",
+                None,
+                "server.stream_idle_timeout_ms must be > 0",
+            ));
+        }
+        if self.server.require_auth && self.server.api_keys.is_empty() {
+            issues.push(ValidationIssue::new(
+                "missing_server_api_keys",
+                None,
+                "server.require_auth is true but server.api_keys is empty",
+            ));
+        }
+        if self.server.api_keys.iter().any(|key| key.trim().is_empty()) {
+            issues.push(ValidationIssue::new(
+                "empty_server_api_key",
+                None,
+                "server.api_keys must not contain empty keys",
+            ));
+        }
+
+        let mut route_models = std::collections::HashSet::new();
+        for route in &self.routes {
+            if route.model.trim().is_empty() {
+                issues.push(ValidationIssue::new(
+                    "empty_route_model",
+                    None,
+                    "route model must not be empty",
+                ));
+            } else if !route_models.insert(route.model.as_str()) {
+                issues.push(ValidationIssue::new(
+                    "duplicate_route",
+                    None,
+                    format!("duplicate route for model `{}`", route.model),
+                ));
+            }
+            if route.chain.is_empty() {
+                issues.push(ValidationIssue::new(
+                    "empty_route_chain",
+                    None,
+                    format!("route `{}`: chain must not be empty", route.model),
+                ));
+            }
+            for provider_id in &route.chain {
+                if !ids.contains(provider_id.as_str()) {
+                    issues.push(ValidationIssue::new(
+                        "unknown_provider_ref",
+                        Some(provider_id.as_str()),
+                        format!(
+                            "route `{}` references unknown provider `{provider_id}`",
+                            route.model
+                        ),
+                    ));
+                }
+            }
+        }
+
+        issues
+    }
+
+    /// Every runtime problem: secrets that cannot be resolved right now.
+    pub fn runtime_issues(&self) -> Vec<ValidationIssue> {
+        let mut issues = Vec::new();
+        for provider in &self.providers {
+            if !provider.has_auth() {
+                continue;
+            }
+            let id = provider.id.as_str();
+            if let Some(value) = &provider.api_key {
+                if let Err(detail) = expand_env(value) {
+                    issues.push(ValidationIssue::new(
+                        "missing_env_reference",
+                        Some(id),
+                        format!("provider `{id}`: {detail}"),
+                    ));
+                }
+                continue;
+            }
+            match &provider.api_key_env {
+                Some(name) => {
+                    let present = std::env::var(name)
+                        .map(|value| !value.is_empty())
+                        .unwrap_or(false);
+                    if !present {
+                        issues.push(ValidationIssue::new(
+                            "missing_api_key_env",
+                            Some(id),
+                            format!("provider `{id}`: {name} is missing"),
+                        ));
+                    }
+                }
+                None => issues.push(ValidationIssue::new(
+                    "missing_provider_auth",
+                    Some(id),
+                    format!("provider `{id}`: no api_key or api_key_env"),
+                )),
+            }
+        }
+        if let Err(error) = self.resolved_server_api_keys() {
+            issues.push(ValidationIssue::new(
+                "missing_env_reference",
+                None,
+                error.to_string(),
+            ));
+        }
+        issues
     }
 
     pub fn resolved_server_api_keys(&self) -> Result<Vec<String>> {
@@ -517,6 +678,9 @@ fn default_first_byte_timeout_ms() -> u64 {
 }
 fn default_stream_idle_timeout_ms() -> u64 {
     300_000
+}
+fn default_shutdown_grace_ms() -> u64 {
+    10_000
 }
 fn default_max_concurrency() -> usize {
     4

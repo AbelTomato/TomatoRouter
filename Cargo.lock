@@ -2458,8 +2458,8 @@ dependencies = [
 ]
 
 [[package]]
-name = "tomato-router"
-version = "0.1.0"
+name = "tomato_router"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "arc-swap",
@@ -2471,6 +2471,7 @@ dependencies = [
  "crossterm",
  "futures-util",
  "http",
+ "libc",
  "ratatui",
  "reqwest",
  "serde",

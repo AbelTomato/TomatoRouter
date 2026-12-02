@@ -64,7 +64,7 @@ fn draw_too_small(frame: &mut Frame, area: Rect) {
     let paragraph = Paragraph::new(text).alignment(Alignment::Center).block(
         Block::default()
             .borders(Borders::ALL)
-            .title(" Tomato Router "),
+            .title(" TomatoRouter "),
     );
     frame.render_widget(paragraph, area);
 }
@@ -77,7 +77,7 @@ fn draw_header(frame: &mut Frame, app: &App, area: Rect) {
 
     let mut spans = vec![
         Span::styled(
-            " Tomato Router ",
+            " TomatoRouter ",
             Style::default()
                 .fg(Color::LightRed)
                 .add_modifier(Modifier::BOLD),
@@ -983,7 +983,7 @@ fn centered(area: Rect, width: u16, height: u16) -> Rect {
 }
 
 const HELP_LINES: &[&str] = &[
-    "# Tomato Router TUI",
+    "# TomatoRouter TUI",
     "",
     "The gateway runs inside this process. Quitting the TUI stops it.",
     "",

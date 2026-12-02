@@ -1,4 +1,4 @@
-//! Tomato Router: a local, strict-priority OpenAI Responses gateway.
+//! TomatoRouter: a local, strict-priority OpenAI Responses gateway.
 //!
 //! The public surface is the Responses API. Requests can be served either by
 //! providers that natively speak Responses (`wire_api = "responses"`), by

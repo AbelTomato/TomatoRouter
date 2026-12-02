@@ -1,6 +1,6 @@
 # AGENTS.md
 
-本文件定义 Tomato Router 的文档规范与开发日志规范，作为长期维护时的协作约定。所有参与开发的人和 AI Agent 都应遵循。
+本文件定义 TomatoRouter 的文档规范与开发日志规范，作为长期维护时的协作约定。所有参与开发的人和 AI Agent 都应遵循。
 
 ## 1. 文档规范
 
@@ -23,6 +23,7 @@
 | `docs/codex-setup.md` | Codex 接入、自动同步和 WSL 网络访问 |
 | `docs/codex-desktop-custom-models.md` | Codex 桌面端自定义模型目录 |
 | `docs/tui.md` | TUI 按键、保存语义和日志行为 |
+| `docs/plans/YYYY-MM-DD-*.md` | 阶段性实施计划与任务拆解 |
 | `docs/devlog/YYYY-MM-DD.md` | 按日期归档的开发日志 |
 | `AGENTS.md` | 本规范与长期维护约定 |
 

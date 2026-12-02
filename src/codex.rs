@@ -1,6 +1,6 @@
 //! Codex user configuration synchronization.
 //!
-//! Only the fields owned by Tomato Router are changed. `toml_edit` keeps the
+//! Only the fields owned by TomatoRouter are changed. `toml_edit` keeps the
 //! rest of the document, including comments and unrelated Codex settings.
 
 use std::fs;
@@ -152,7 +152,7 @@ fn render_update(original: &str, provider_id: &str, model: &str, base_url: &str)
         .as_table_mut()
         .with_context(|| format!("Codex provider `{provider_id}` must be a TOML table"))?;
 
-    provider["name"] = value("Tomato Router");
+    provider["name"] = value("TomatoRouter");
     provider["base_url"] = value(base_url);
     provider["env_key"] = value(DEFAULT_ENV_KEY);
     provider["wire_api"] = value("responses");
@@ -342,7 +342,7 @@ foo = true
     #[test]
     fn writes_backup_and_is_idempotent() {
         let root = std::env::temp_dir().join(format!(
-            "tomato-router-codex-test-{}-{}",
+            "tomato_router-codex-test-{}-{}",
             std::process::id(),
             SystemTime::now()
                 .duration_since(UNIX_EPOCH)

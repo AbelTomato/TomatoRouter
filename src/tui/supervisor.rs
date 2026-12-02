@@ -235,7 +235,7 @@ async fn start_server(
         config.server.listen = listen;
     }
     let listen = config.server.listen.clone();
-    let state = AppState::new(config)?;
+    let state = AppState::new(config, config_path.clone())?;
     let (listener, actual) = server::bind(&listen)
         .await
         .with_context(|| format!("cannot start gateway on `{listen}`"))?;
@@ -283,6 +283,7 @@ async fn stop_running(
 
     let active_requests: usize = server
         .state
+        .runtime()
         .providers
         .all()
         .iter()

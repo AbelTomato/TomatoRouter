@@ -6,8 +6,10 @@ use serde_json::Value;
 
 use crate::config::WireApi;
 use crate::error::{AttemptError, ErrorKind, GatewayError};
+use crate::protocol::chat_egress;
+use crate::protocol::chat_ingress::ChatIngress;
 use crate::provider::{ProviderLease, QueueError};
-use crate::state::AppState;
+use crate::state::Runtime;
 use crate::upstream::{chat, messages, responses};
 
 /// Executes one Responses request against the strict-priority provider chain.
@@ -15,8 +17,13 @@ use crate::upstream::{chat, messages, responses};
 /// The chain is walked from the highest priority provider downwards. A provider
 /// is skipped when its circuit breaker is open, when its local queue rejects the
 /// request, or when it fails before anything has been committed to the client.
+///
+/// `runtime` is a single consistent snapshot taken once per request. This
+/// function deliberately stays entry-point agnostic: the chat completions entry
+/// translates its request into this shape and reuses the exact same state
+/// machine (decision D1 in `docs/plans/2026-12-01-m0-agent-integration.md`).
 pub async fn execute(
-    state: &AppState,
+    runtime: &Runtime,
     request: Value,
     requested_model: &str,
     client_wants_stream: bool,
@@ -29,15 +36,15 @@ pub async fn execute(
         ));
     }
 
-    let chain = state.router.chain_for(requested_model);
+    let chain = runtime.router.chain_for(requested_model);
     if chain.is_empty() {
         return Err(GatewayError::bad_request(format!(
             "no provider is configured for model `{requested_model}`"
         )));
     }
 
-    let first_byte_timeout = Duration::from_millis(state.config.server.first_byte_timeout_ms);
-    let idle_timeout = Duration::from_millis(state.config.server.stream_idle_timeout_ms);
+    let first_byte_timeout = Duration::from_millis(runtime.config.server.first_byte_timeout_ms);
+    let idle_timeout = Duration::from_millis(runtime.config.server.stream_idle_timeout_ms);
     let timeouts = responses::Timeouts {
         first_byte: first_byte_timeout,
         idle: idle_timeout,
@@ -231,4 +238,47 @@ pub async fn execute(
     }
 
     Err(GatewayError::all_failed(attempts))
+}
+
+/// Chat Completions entry point.
+///
+/// This is a thin wrapper, deliberately: the chat request is translated into the
+/// Responses shape and served by `execute` unchanged, then the Responses event
+/// stream is translated back into chat frames. Nothing in the routing state
+/// machine (strict priority, admission, breaker, commit point) is duplicated.
+///
+/// `execute` is always called with `client_wants_stream = true` because the Chat
+/// and Messages adapters only emit streaming Responses events. A non-streaming
+/// chat client is served by aggregating that stream in the egress layer.
+pub async fn execute_chat_ingress(
+    runtime: &Runtime,
+    ingress: ChatIngress,
+    headers: &HeaderMap,
+) -> Result<Response, GatewayError> {
+    let model = ingress.model.clone();
+    let stream = ingress.stream;
+
+    let response = execute(runtime, ingress.request, &model, true, headers).await?;
+    let reasoning_field = reasoning_field_for(runtime, &response);
+
+    Ok(chat_egress::convert(
+        response,
+        chat_egress::ChatMeta {
+            model,
+            stream,
+            reasoning_field,
+        },
+    )
+    .await)
+}
+
+/// Reasoning deltas use a provider-specific field name when configured.
+fn reasoning_field_for(runtime: &Runtime, response: &Response) -> String {
+    response
+        .headers()
+        .get("x-tomato-provider")
+        .and_then(|value| value.to_str().ok())
+        .and_then(|id| runtime.providers.get(id))
+        .and_then(|provider| provider.config.compat.reasoning_field.clone())
+        .unwrap_or_else(|| "reasoning_content".to_string())
 }

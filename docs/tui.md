@@ -5,13 +5,13 @@ TUI 和网关运行在同一个进程里。退出 TUI（`q` 或 Ctrl+C）会先�
 ## 启动
 
 ```powershell
-.\target\release\tomato-router.exe --config config\tomato.toml tui
+.\target\release\tomato_router.exe --config config\tomato.toml tui
 ```
 
 打开后立即启动网关：
 
 ```powershell
-.\target\release\tomato-router.exe --config config\tomato.toml tui --autostart
+.\target\release\tomato_router.exe --config config\tomato.toml tui --autostart
 ```
 
 ## 界面与按键

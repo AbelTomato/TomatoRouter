@@ -133,6 +133,9 @@ pub struct GatewayError {
     pub message: String,
     pub attempts: Vec<AttemptError>,
     pub retry_after: Option<Duration>,
+    /// Offending request field, when the failure is tied to one. Chat clients
+    /// use `param` to point at the exact argument they sent.
+    pub param: Option<String>,
 }
 
 impl GatewayError {
@@ -143,6 +146,31 @@ impl GatewayError {
             message: message.into(),
             attempts: Vec::new(),
             retry_after: None,
+            param: None,
+        }
+    }
+
+    /// A request field the gateway refuses to silently ignore.
+    pub fn unsupported_parameter(param: impl Into<String>, message: impl Into<String>) -> Self {
+        Self {
+            status: StatusCode::BAD_REQUEST,
+            code: "unsupported_parameter",
+            message: message.into(),
+            attempts: Vec::new(),
+            retry_after: None,
+            param: Some(param.into()),
+        }
+    }
+
+    /// Content the gateway cannot forward yet (images, audio).
+    pub fn unsupported_content(param: impl Into<String>, message: impl Into<String>) -> Self {
+        Self {
+            status: StatusCode::BAD_REQUEST,
+            code: "unsupported_content",
+            message: message.into(),
+            attempts: Vec::new(),
+            retry_after: None,
+            param: Some(param.into()),
         }
     }
 
@@ -153,6 +181,7 @@ impl GatewayError {
             message: "missing or invalid local API key".to_string(),
             attempts: Vec::new(),
             retry_after: None,
+            param: None,
         }
     }
 
@@ -163,6 +192,7 @@ impl GatewayError {
             message: "request body is too large".to_string(),
             attempts: Vec::new(),
             retry_after: None,
+            param: None,
         }
     }
 
@@ -173,6 +203,29 @@ impl GatewayError {
             message: message.into(),
             attempts: Vec::new(),
             retry_after: None,
+            param: None,
+        }
+    }
+
+    pub fn forbidden(message: impl Into<String>) -> Self {
+        Self {
+            status: StatusCode::FORBIDDEN,
+            code: "forbidden",
+            message: message.into(),
+            attempts: Vec::new(),
+            retry_after: None,
+            param: None,
+        }
+    }
+
+    pub fn conflict(code: &'static str, message: impl Into<String>) -> Self {
+        Self {
+            status: StatusCode::CONFLICT,
+            code,
+            message: message.into(),
+            attempts: Vec::new(),
+            retry_after: None,
+            param: None,
         }
     }
 
@@ -193,6 +246,7 @@ impl GatewayError {
             ),
             attempts: vec![attempt],
             retry_after: None,
+            param: None,
         }
     }
 
@@ -208,6 +262,7 @@ impl GatewayError {
             ),
             attempts: vec![attempt],
             retry_after: None,
+            param: None,
         }
     }
 
@@ -261,6 +316,7 @@ impl GatewayError {
             message,
             attempts,
             retry_after: Some(Duration::from_secs(1)),
+            param: None,
         }
     }
 
@@ -294,7 +350,7 @@ impl IntoResponse for GatewayError {
             "error": {
                 "message": self.message,
                 "type": if self.status == StatusCode::UNAUTHORIZED { "authentication_error" } else { "gateway_error" },
-                "param": null,
+                "param": self.param,
                 "code": self.code,
             }
         }));

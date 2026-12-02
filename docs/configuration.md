@@ -1,6 +1,23 @@
 # 配置参考
 
-本文列出 `[[providers]]` 的完整字段、鉴权方式和上游协议兼容项。最小可用配置和启动步骤见 [README](../README.md)。
+本文列出 `[server]` 字段、`[[providers]]` 的完整字段、鉴权方式、上游协议兼容项，以及 `--check` 的契约。最小可用配置和启动步骤见 [README](../README.md)。
+
+## Server
+
+```toml
+[server]
+listen = "127.0.0.1:8787"        # 监听地址
+require_auth = false             # 是否校验本地 Bearer token
+api_keys = []                    # require_auth = true 时至少一个
+max_body_bytes = 33554432        # 请求体上限
+connect_timeout_ms = 10000       # 连接上游超时
+first_byte_timeout_ms = 120000   # 等待上游响应头/首个 SSE 事件的超时
+stream_idle_timeout_ms = 300000  # 流式输出中途的空闲超时
+shutdown_grace_ms = 10000        # 关停时等待在途流的最长时间；0 = 不等待
+log_request_bodies = false       # 记录完整请求体（含 prompt 和源码）
+```
+
+`shutdown_grace_ms` 只影响 `POST /admin/shutdown`、Ctrl+C 和 SIGTERM 的收尾行为：`axum::serve` 先停止接受新连接并等待在途请求，超过该值后仍未结束的连接会被丢弃。一次正常长回答的收尾通常需要 5–10 秒，因此默认 10 秒；把它设成 5 秒对长回答偏紧。
 
 ## Provider
 
@@ -86,6 +103,63 @@ Messages 适配器的行为：
 - **工具**：函数工具和自定义工具都会转成 Messages `tools`；自定义工具仍使用单 `input` 字符串包装，返回时还原为 `custom_tool_call`。`web_search`、`tool_search` 等原生 Responses 工具会被丢弃。
 - **消息重组**：developer/system 消息合并进顶层 `system`；assistant 文本和 `tool_use` 合并到同一条 assistant 消息；`tool_result` 合并到 user 消息。
 - **max_tokens**：Anthropic 要求该字段。请求带 `max_output_tokens` 时使用请求值，否则使用 `compat.default_max_tokens`（默认 16384）。
+
+## 配置校验
+
+`--check` 有三段行为，供 CLI 和外部工具（Desk 的配置表单保存闸）共用：
+
+| 命令 | 校验内容 | 是否读环境变量 |
+| --- | --- | --- |
+| `--check` | 结构 + 运行时（默认，与旧版本一致） | 是 |
+| `--check --structure-only` | 只校验结构、引用和数值范围 | 否 |
+| `--check --check-json` | 同 `--check`，但输出机器可读 JSON | 是 |
+| `--check --structure-only --check-json` | 只校验结构，输出 JSON | 否 |
+
+为什么需要 `--structure-only`：`validate_runtime()` 会遍历 provider 的 `api_key_env`，环境变量不存在就报错。Desk 保存表单时是「生成临时 TOML → `--check` → 通过才落盘」，而上游密钥保存在 Credential Manager，只在 spawn Router 时注入。不带 `--structure-only` 会把合法配置报成非法。
+
+JSON 输出形状（`--check-json`）：
+
+```json
+{"ok": false, "stage": "structure",
+ "errors": [{"code": "invalid_base_url", "provider": "primary",
+             "message": "provider `primary`: invalid base_url"}]}
+```
+
+- `stage` 取 `"structure"` 或 `"runtime"`；解析 TOML 失败也归为 `structure`。
+- `errors[].code` 是稳定短标识，`message` 是原始英文详情，`provider` 在问题与具体 provider 相关时出现。
+- 键按字母序输出（`serde_json` 默认行为），解析方不应依赖顺序。
+
+### 退出码与错误码
+
+| 退出码 | 含义 |
+| --- | --- |
+| `0` | 校验通过，或进程正常退出 |
+| `1` | 配置非法（结构或运行时） |
+| `2` | 用法错误（由 clap 产生） |
+| `3` | 端口上已有 Router 实例，拒绝重复启动 |
+
+结构类 `code`：
+
+| `code` | 含义 |
+| --- | --- |
+| `invalid_toml` | TOML 解析失败或文件不可读 |
+| `no_providers` | 没有定义任何 provider |
+| `empty_provider_id` / `duplicate_provider_id` | provider id 为空或重复 |
+| `invalid_base_url` / `invalid_base_url_scheme` / `base_url_has_query` | `base_url` 非法、非 http(s)、带 query/fragment |
+| `invalid_max_concurrency` / `invalid_failure_threshold` | 数值必须 > 0 |
+| `invalid_extra_body` / `invalid_default_max_tokens` | `compat` 字段非法 |
+| `empty_listen` / `invalid_max_body_bytes` / `invalid_first_byte_timeout` / `invalid_stream_idle_timeout` | `[server]` 字段非法 |
+| `missing_server_api_keys` / `empty_server_api_key` | `require_auth` 打开但没有可用 key |
+| `empty_route_model` / `duplicate_route` / `empty_route_chain` | 路由定义非法 |
+| `unknown_provider_ref` | 路由引用了不存在的 provider |
+
+运行时类 `code`：
+
+| `code` | 含义 |
+| --- | --- |
+| `missing_api_key_env` | `api_key_env` 指向的环境变量未设置或为空 |
+| `missing_env_reference` | `api_key = "${NAME}"` 中的变量未设置 |
+| `missing_provider_auth` | 启用鉴权但既没有 `api_key` 也没有 `api_key_env` |
 
 ## 编辑方式
 
